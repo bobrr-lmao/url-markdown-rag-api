@@ -1,0 +1,14 @@
+name = "url-markdown-rag-api"
+main = "src/index.ts"
+compatibility_date = "2024-12-01"
+
+[vars]
+# NEVER set ALLOW_UNAUTHENTICATED_DEV = "true" in production.
+# It is only intended for local `wrangler dev` testing when no secret is set.
+ALLOW_UNAUTHENTICATED_DEV = "false"
+
+# Secrets (set via CLI, NEVER commit real values here):
+#   wrangler secret put RAPIDAPI_PROXY_SECRET
+#
+# RapidAPI sends this value in the `X-RapidAPI-Proxy-Secret` header on every request.
+# All /v1/* endpoints fail closed if RAPIDAPI_PROXY_SECRET is unset in production.

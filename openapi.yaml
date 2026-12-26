@@ -1,0 +1,672 @@
+openapi: 3.0.3
+info:
+  title: URL & HTML to Clean Markdown & RAG Chunker API
+  version: 1.0.0
+  description: |
+    Ultra-fast, edge-native API that converts public URLs and raw HTML into clean GitHub-Flavored Markdown
+    and splits Markdown into RAG-ready chunks with heading breadcrumbs, code-fence preservation, and configurable overlap.
+
+    **Key Features:**
+    - Boilerplate stripping (`script`, `style`, `nav`, `footer`, `aside`, cookie banners) + custom CSS `stripSelectors`
+    - Preserves headings (H1-H6), nested lists, blockquotes, GFM pipe tables, inline & fenced code blocks with language tags
+    - Relative URL resolution against `baseUrl` / final fetched URL
+    - Heading-aware and paragraph-based RAG chunking with deterministic token estimation (`ceil(chars / 4)`)
+    - Strict SSRF protection, manual redirect validation (max 5 hops), 2 MiB body/response cap, and timeout enforcement
+  contact:
+    name: API Support
+    url: https://github.com/bobrr-lmao/url-markdown-rag-api
+servers:
+  - url: https://url-markdown-rag-api.your-subdomain.workers.dev
+    description: Cloudflare Workers production deployment (replace with your workers.dev or custom domain URL)
+security:
+  - RapidApiProxySecret: []
+tags:
+  - name: System
+    description: Health checks and service metadata
+  - name: Conversion
+    description: Convert URLs and HTML into clean Markdown
+  - name: RAG
+    description: Split Markdown, HTML, or URLs into embedding-ready RAG chunks
+paths:
+  /health:
+    get:
+      tags:
+        - System
+      summary: Health check
+      description: Unauthenticated liveness probe returning service name and version.
+      security: []
+      responses:
+        "200":
+          description: Service is healthy
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/HealthResponse"
+              example:
+                ok: true
+                service: url-markdown-rag-api
+                version: 1.0.0
+  /v1/url-to-markdown:
+    post:
+      tags:
+        - Conversion
+      summary: Fetch URL and convert to clean Markdown
+      description: |
+        Fetches a public `http://` or `https://` page with strict SSRF protection (blocks private/loopback/link-local/CGNAT/metadata IPs,
+        non-canonical numeric IP encodings, and re-validates every redirect hop up to 5 hops), strips boilerplate, and returns clean Markdown.
+        Maximum upstream response size is 2 MiB.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/UrlToMarkdownRequest"
+            example:
+              url: https://example.com/docs/getting-started
+              includeLinks: true
+              includeImages: false
+              stripBoilerplate: true
+              stripSelectors:
+                - ".newsletter-box"
+              preserveTables: true
+              maxChars: 25000
+              timeoutMs: 8000
+      responses:
+        "200":
+          description: Successfully converted URL to Markdown
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/UrlToMarkdownEnvelope"
+              example:
+                ok: true
+                data:
+                  url: https://example.com/docs/getting-started
+                  finalUrl: https://example.com/docs/getting-started
+                  title: Getting Started
+                  canonicalUrl: https://example.com/docs/getting-started
+                  language: en
+                  markdown: "# Getting Started\n\nWelcome to the guide."
+                  wordCount: 6
+                  estimatedTokens: 10
+                  fetchStatus: 200
+                  contentType: text/html; charset=utf-8
+                  truncated: false
+                meta:
+                  requestId: 550e8400-e29b-41d4-a716-446655440000
+                  durationMs: 42
+        "400":
+          $ref: "#/components/responses/BadRequest"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "403":
+          $ref: "#/components/responses/Forbidden"
+        "413":
+          $ref: "#/components/responses/PayloadTooLarge"
+        "422":
+          $ref: "#/components/responses/UnprocessableEntity"
+        "500":
+          $ref: "#/components/responses/InternalError"
+        "502":
+          $ref: "#/components/responses/BadGateway"
+        "504":
+          $ref: "#/components/responses/GatewayTimeout"
+  /v1/html-to-markdown:
+    post:
+      tags:
+        - Conversion
+      summary: Convert raw HTML to clean Markdown
+      description: |
+        Converts raw HTML (up to 2 MiB request body) into clean GitHub-Flavored Markdown without making any outbound network requests.
+        Also extracts document title, canonical URL, language, headings outline, and discovered links.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/HtmlToMarkdownRequest"
+            example:
+              html: "<html lang='en'><head><title>API Docs</title></head><body><nav>Menu</nav><main><h1>Intro</h1><p>Read the <a href='/guide'>guide</a>.</p></main></body></html>"
+              baseUrl: https://docs.example.com
+              stripBoilerplate: true
+              includeLinks: true
+              includeImages: false
+              preserveTables: true
+              stripSelectors:
+                - ".ad-banner"
+      responses:
+        "200":
+          description: Successfully converted HTML to Markdown
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/HtmlToMarkdownEnvelope"
+              example:
+                ok: true
+                data:
+                  title: API Docs
+                  canonicalUrl: null
+                  language: en
+                  markdown: "# Intro\n\nRead the [guide](https://docs.example.com/guide)."
+                  headings:
+                    - level: 1
+                      text: Intro
+                  links:
+                    - text: guide
+                      href: https://docs.example.com/guide
+                  wordCount: 5
+                  estimatedTokens: 14
+                  truncated: false
+                meta:
+                  requestId: 550e8400-e29b-41d4-a716-446655440001
+                  durationMs: 3
+        "400":
+          $ref: "#/components/responses/BadRequest"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "403":
+          $ref: "#/components/responses/Forbidden"
+        "413":
+          $ref: "#/components/responses/PayloadTooLarge"
+        "500":
+          $ref: "#/components/responses/InternalError"
+  /v1/markdown-chunker:
+    post:
+      tags:
+        - RAG
+      summary: Chunk URL, HTML, or Markdown for RAG pipelines
+      description: |
+        Accepts **exactly one** source (`url`, `html`, or `markdown`) and splits the resulting Markdown into embedding-ready chunks.
+        Preserves `headingPath` breadcrumbs, avoids splitting inside fenced code blocks, supports configurable token overlap,
+        and provides deterministic token counts (`ceil(chars / 4)`).
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/MarkdownChunkerRequest"
+            examples:
+              fromMarkdown:
+                summary: Chunk raw Markdown by heading
+                value:
+                  markdown: "# Guide\n\nIntro paragraph.\n\n## Install\n\n```bash\nnpm install my-sdk\n```"
+                  maxTokensPerChunk: 512
+                  overlapTokens: 64
+                  splitBy: heading
+              fromUrl:
+                summary: Fetch URL and chunk by paragraph
+                value:
+                  url: https://example.com/article
+                  maxTokensPerChunk: 384
+                  overlapTokens: 48
+                  splitBy: paragraph
+                  stripBoilerplate: true
+              fromHtml:
+                summary: Convert HTML and chunk
+                value:
+                  html: "<h1>Overview</h1><p>Edge-native chunking for vector databases.</p>"
+                  maxTokensPerChunk: 256
+                  overlapTokens: 32
+      responses:
+        "200":
+          description: Successfully generated RAG chunks
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/MarkdownChunkerEnvelope"
+              example:
+                ok: true
+                data:
+                  chunks:
+                    - index: 0
+                      headingPath:
+                        - Guide
+                      content: "# Guide\n\nIntro paragraph."
+                      charCount: 25
+                      estimatedTokens: 7
+                    - index: 1
+                      headingPath:
+                        - Guide
+                        - Install
+                      content: "## Install\n\n```bash\nnpm install my-sdk\n```"
+                      charCount: 41
+                      estimatedTokens: 11
+                  totalChunks: 2
+                  totalEstimatedTokens: 18
+                  sourceType: markdown
+                meta:
+                  requestId: 550e8400-e29b-41d4-a716-446655440002
+                  durationMs: 2
+        "400":
+          $ref: "#/components/responses/BadRequest"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "403":
+          $ref: "#/components/responses/Forbidden"
+        "413":
+          $ref: "#/components/responses/PayloadTooLarge"
+        "422":
+          $ref: "#/components/responses/UnprocessableEntity"
+        "500":
+          $ref: "#/components/responses/InternalError"
+        "502":
+          $ref: "#/components/responses/BadGateway"
+        "504":
+          $ref: "#/components/responses/GatewayTimeout"
+components:
+  securitySchemes:
+    RapidApiProxySecret:
+      type: apiKey
+      in: header
+      name: X-RapidAPI-Proxy-Secret
+      description: Shared proxy/API secret header (compatible with RapidAPI Studio Firewall or any API gateway/client) stored in Cloudflare Workers via `wrangler secret put RAPIDAPI_PROXY_SECRET`.
+  responses:
+    BadRequest:
+      description: Invalid JSON, schema validation error, or SSRF policy block
+      content:
+        application/json:
+          schema:
+            $ref: "#/components/schemas/ErrorEnvelope"
+          example:
+            ok: false
+            error:
+              code: SSRF_BLOCKED
+              message: Target IPv4 address is blocked by SSRF policy.
+            requestId: 550e8400-e29b-41d4-a716-446655440010
+    Unauthorized:
+      description: Missing X-RapidAPI-Proxy-Secret header
+      content:
+        application/json:
+          schema:
+            $ref: "#/components/schemas/ErrorEnvelope"
+          example:
+            ok: false
+            error:
+              code: UNAUTHORIZED
+              message: Missing required X-RapidAPI-Proxy-Secret header.
+            requestId: 550e8400-e29b-41d4-a716-446655440011
+    Forbidden:
+      description: Invalid X-RapidAPI-Proxy-Secret header or unconfigured server secret (fail-closed)
+      content:
+        application/json:
+          schema:
+            $ref: "#/components/schemas/ErrorEnvelope"
+          example:
+            ok: false
+            error:
+              code: FORBIDDEN
+              message: Invalid X-RapidAPI-Proxy-Secret header.
+            requestId: 550e8400-e29b-41d4-a716-446655440012
+    PayloadTooLarge:
+      description: Request body or upstream response exceeded 2 MiB limit
+      content:
+        application/json:
+          schema:
+            $ref: "#/components/schemas/ErrorEnvelope"
+          example:
+            ok: false
+            error:
+              code: PAYLOAD_TOO_LARGE
+              message: Request body exceeds maximum allowed size of 2097152 bytes.
+            requestId: 550e8400-e29b-41d4-a716-446655440013
+    UnprocessableEntity:
+      description: Upstream URL returned an unsupported non-text Content-Type (e.g., PDF or binary)
+      content:
+        application/json:
+          schema:
+            $ref: "#/components/schemas/ErrorEnvelope"
+          example:
+            ok: false
+            error:
+              code: UNSUPPORTED_CONTENT_TYPE
+              message: Unsupported content type "application/pdf". Expected HTML or text content.
+            requestId: 550e8400-e29b-41d4-a716-446655440014
+    InternalError:
+      description: Unexpected server error
+      content:
+        application/json:
+          schema:
+            $ref: "#/components/schemas/ErrorEnvelope"
+          example:
+            ok: false
+            error:
+              code: INTERNAL_ERROR
+              message: An unexpected internal error occurred.
+            requestId: 550e8400-e29b-41d4-a716-446655440015
+    BadGateway:
+      description: Upstream fetch failed, returned non-2xx, or exceeded redirect limit
+      content:
+        application/json:
+          schema:
+            $ref: "#/components/schemas/ErrorEnvelope"
+          example:
+            ok: false
+            error:
+              code: UPSTREAM_HTTP_ERROR
+              message: Upstream server returned HTTP 404.
+            requestId: 550e8400-e29b-41d4-a716-446655440016
+    GatewayTimeout:
+      description: Upstream fetch timed out
+      content:
+        application/json:
+          schema:
+            $ref: "#/components/schemas/ErrorEnvelope"
+          example:
+            ok: false
+            error:
+              code: UPSTREAM_TIMEOUT
+              message: Upstream request timed out after 8000ms.
+            requestId: 550e8400-e29b-41d4-a716-446655440017
+  schemas:
+    HealthResponse:
+      type: object
+      required: [ok, service, version]
+      properties:
+        ok:
+          type: boolean
+          example: true
+        service:
+          type: string
+          example: url-markdown-rag-api
+        version:
+          type: string
+          example: 1.0.0
+    ResponseMeta:
+      type: object
+      required: [requestId, durationMs]
+      properties:
+        requestId:
+          type: string
+          description: Request correlation identifier (echoes X-Request-Id when valid, otherwise server-generated UUID).
+        durationMs:
+          type: integer
+          minimum: 0
+    ErrorBody:
+      type: object
+      required: [code, message]
+      properties:
+        code:
+          type: string
+        message:
+          type: string
+        details:
+          description: Optional structured error details.
+    ErrorEnvelope:
+      type: object
+      required: [ok, error, requestId]
+      properties:
+        ok:
+          type: boolean
+          enum: [false]
+        error:
+          $ref: "#/components/schemas/ErrorBody"
+        requestId:
+          type: string
+    HeadingEntry:
+      type: object
+      required: [level, text]
+      properties:
+        level:
+          type: integer
+          minimum: 1
+          maximum: 6
+        text:
+          type: string
+    LinkEntry:
+      type: object
+      required: [text, href]
+      properties:
+        text:
+          type: string
+        href:
+          type: string
+    UrlToMarkdownRequest:
+      type: object
+      required: [url]
+      properties:
+        url:
+          type: string
+          format: uri
+          maxLength: 2048
+          description: Public http:// or https:// URL to fetch and convert.
+        includeLinks:
+          type: boolean
+          default: true
+        includeImages:
+          type: boolean
+          default: false
+        stripBoilerplate:
+          type: boolean
+          default: true
+        stripSelectors:
+          type: array
+          maxItems: 25
+          items:
+            type: string
+            maxLength: 128
+          description: Additional CSS selectors to remove before conversion.
+        preserveTables:
+          type: boolean
+          default: true
+        maxChars:
+          type: integer
+          minimum: 100
+          maximum: 500000
+          description: Optional character cap for the returned Markdown.
+        timeoutMs:
+          type: integer
+          minimum: 500
+          maximum: 15000
+          default: 8000
+    UrlToMarkdownData:
+      type: object
+      required:
+        - url
+        - finalUrl
+        - title
+        - canonicalUrl
+        - language
+        - markdown
+        - wordCount
+        - estimatedTokens
+        - fetchStatus
+        - contentType
+        - truncated
+      properties:
+        url:
+          type: string
+        finalUrl:
+          type: string
+        title:
+          type: string
+        canonicalUrl:
+          type: string
+          nullable: true
+        language:
+          type: string
+          nullable: true
+        markdown:
+          type: string
+        wordCount:
+          type: integer
+        estimatedTokens:
+          type: integer
+        fetchStatus:
+          type: integer
+        contentType:
+          type: string
+        truncated:
+          type: boolean
+    UrlToMarkdownEnvelope:
+      type: object
+      required: [ok, data, meta]
+      properties:
+        ok:
+          type: boolean
+          enum: [true]
+        data:
+          $ref: "#/components/schemas/UrlToMarkdownData"
+        meta:
+          $ref: "#/components/schemas/ResponseMeta"
+    HtmlToMarkdownRequest:
+      type: object
+      required: [html]
+      properties:
+        html:
+          type: string
+          minLength: 1
+        baseUrl:
+          type: string
+          format: uri
+          description: Optional http:// or https:// base URL used to resolve relative links and images.
+        stripBoilerplate:
+          type: boolean
+          default: true
+        includeLinks:
+          type: boolean
+          default: true
+        includeImages:
+          type: boolean
+          default: false
+        preserveTables:
+          type: boolean
+          default: true
+        stripSelectors:
+          type: array
+          maxItems: 25
+          items:
+            type: string
+            maxLength: 128
+        maxChars:
+          type: integer
+          minimum: 100
+          maximum: 500000
+    HtmlToMarkdownData:
+      type: object
+      required:
+        - title
+        - canonicalUrl
+        - language
+        - markdown
+        - headings
+        - links
+        - wordCount
+        - estimatedTokens
+        - truncated
+      properties:
+        title:
+          type: string
+        canonicalUrl:
+          type: string
+          nullable: true
+        language:
+          type: string
+          nullable: true
+        markdown:
+          type: string
+        headings:
+          type: array
+          items:
+            $ref: "#/components/schemas/HeadingEntry"
+        links:
+          type: array
+          items:
+            $ref: "#/components/schemas/LinkEntry"
+        wordCount:
+          type: integer
+        estimatedTokens:
+          type: integer
+        truncated:
+          type: boolean
+    HtmlToMarkdownEnvelope:
+      type: object
+      required: [ok, data, meta]
+      properties:
+        ok:
+          type: boolean
+          enum: [true]
+        data:
+          $ref: "#/components/schemas/HtmlToMarkdownData"
+        meta:
+          $ref: "#/components/schemas/ResponseMeta"
+    MarkdownChunkerRequest:
+      type: object
+      description: Provide exactly one of `url`, `html`, or `markdown`.
+      properties:
+        url:
+          type: string
+          format: uri
+          maxLength: 2048
+        html:
+          type: string
+          minLength: 1
+        markdown:
+          type: string
+          minLength: 1
+        maxTokensPerChunk:
+          type: integer
+          minimum: 50
+          maximum: 8192
+          default: 512
+        overlapTokens:
+          type: integer
+          minimum: 0
+          maximum: 8191
+          default: 64
+          description: Must be strictly less than `maxTokensPerChunk`.
+        splitBy:
+          type: string
+          enum: [heading, paragraph]
+          default: heading
+        includeLinks:
+          type: boolean
+          default: true
+        includeImages:
+          type: boolean
+          default: false
+        stripBoilerplate:
+          type: boolean
+          default: true
+    MarkdownChunk:
+      type: object
+      required: [index, headingPath, content, charCount, estimatedTokens]
+      properties:
+        index:
+          type: integer
+          minimum: 0
+        headingPath:
+          type: array
+          items:
+            type: string
+        content:
+          type: string
+        charCount:
+          type: integer
+        estimatedTokens:
+          type: integer
+    MarkdownChunkerData:
+      type: object
+      required: [chunks, totalChunks, totalEstimatedTokens, sourceType]
+      properties:
+        chunks:
+          type: array
+          items:
+            $ref: "#/components/schemas/MarkdownChunk"
+        totalChunks:
+          type: integer
+        totalEstimatedTokens:
+          type: integer
+        sourceType:
+          type: string
+          enum: [url, html, markdown]
+    MarkdownChunkerEnvelope:
+      type: object
+      required: [ok, data, meta]
+      properties:
+        ok:
+          type: boolean
+          enum: [true]
+        data:
+          $ref: "#/components/schemas/MarkdownChunkerData"
+        meta:
+          $ref: "#/components/schemas/ResponseMeta"
